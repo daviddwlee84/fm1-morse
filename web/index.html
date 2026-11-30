@@ -103,7 +103,8 @@
     <div class="row"><button id="backup" disabled>Download the progress</button>
       <button class="ghost" id="peek" disabled>Only show it</button></div>
     <p class="dim">Nothing changes on the FM-1. The file is plain JSON: every letter's two boxes (0..5), the rounds,
-      and from MORSE 0.7 the settings (speeds, keyer, start page, ...).
+      from MORSE 0.7 the settings (speeds, keyer, start page, ...), from 0.10 every letter's stats (asked, missed, lapses),
+      the same file <a href="learn/">MORSE practice</a> on a phone loads and saves.
       <b>Only show it</b> reads it into the chart below without saving a file.</p>
   </section>
 
@@ -151,9 +152,13 @@
 <script>
 "use strict";
 const ORDER = "KMURESNAPTLWI.JZ=FOY,VG5/Q92H38B?47C1D60X", N = ORDER.length, GROUP = 5, TOP = 5, NEVER = 0xFFFF;
-// format 1 (MORSE 0.4-0.6): the progress; format 2 (0.7): the settings' 12 bytes after it. Both are 6 chunks.
-const BLOB_N = 2 + 2 + 1 + 4 + 4 + N * 2 + N * 4, SET_N = 12, WIRE_N = { 1: 1 + BLOB_N + 2, 2: 1 + BLOB_N + SET_N + 2 };
-const CHUNK = 49, FRAMES = Math.ceil(WIRE_N[2] / CHUNK);
+// format 1 (MORSE 0.4-0.6): the progress; format 2 (0.7): the settings' 12 bytes after it, both 6 chunks; format 3
+// (0.10): 0.9's per-letter stats after those (learn.c ln_stats_blob, 738 bytes), 21 chunks, only when asked for
+const BLOB_N = 2 + 2 + 1 + 4 + 4 + N * 2 + N * 4, SET_N = 12, STATS_N = N * 2 * 9;
+const WIRE_N = { 1: 1 + BLOB_N + 2, 2: 1 + BLOB_N + SET_N + 2, 3: 1 + BLOB_N + SET_N + STATS_N + 2 };
+const CHUNK = 49, FRAMES_OF = { 1: 6, 2: 6, 3: 21 };
+const STAT_KEYS = ["asked", "wrong", "almost", "lapses", "recent", "recent_missed"], RECENT = 16;   // learn.h ln_stats_t
+const atLeast = (maj, min) => firmware && (firmware[0] > maj || (firmware[0] === maj && firmware[1] >= min));
 // the settings' names in the file (host/morse/progress.py Settings, firmware/morse/app.c set_t)
 const KEYERS = ["straight", "iambic_a", "iambic_b"], PAGES = ["menu", "practice", "listen", "key", "rhythm", "type", "chart"];
 const KEY_VIEWS = ["text", "code", "timing"], TYPE_LAYOUTS = ["white_black", "a_to_z", "koch"];
@@ -244,13 +249,54 @@ function setFromDict(d) {
       | (v.listen_hides_text ? 32 : 0) | (v.type_composes ? 64 : 0) | pick("judging", ["rhythm", "strict"]) << 7,
     prog: pick("listen_program", LISTEN_PROGRAMS) });
 }
+// the stats: bytes (ln_stats_blob: asked, wrong, near as u16 LE, lapse, rq, rm as u8, each [char][dir]) <-> the
+// file's "stats" (as MORSE practice, web/learn, and host/morse write it: only the characters with something in them)
+function statsGet(b) {
+  const v = {};
+  STAT_KEYS.forEach((k, a) => { v[k] = [];
+    for (let i = 0; i < N; i++) v[k].push([0, 1].map(d => { const j = 2 * i + d;
+      return a < 3 ? b[a * N * 4 + 2 * j] | b[a * N * 4 + 2 * j + 1] << 8 : b[N * 12 + (a - 3) * N * 2 + j]; })); });
+  return v;
+}
+function statsCheck(b) {   // what the firmware's ln_stats_valid checks
+  const v = statsGet(b);
+  for (let i = 0; i < N; i++) for (let d = 0; d < 2; d++) {
+    const [a, w, n, lp, rq, rm] = STAT_KEYS.map(k => v[k][i][d]);
+    if (w + n > a || lp > w || rq > RECENT || rm > 2 * rq) throw Error(`${ORDER[i]}: stats MORSE would refuse`);
+  }
+  return b;
+}
+function statsToDict(b) {
+  const v = statsGet(b), chars = {};
+  for (let i = 0; i < N; i++) {
+    const r = STAT_KEYS.map(k => v[k][i][0]), s = STAT_KEYS.map(k => v[k][i][1]);
+    if (r.some(x => x) || s.some(x => x)) chars[ORDER[i]] = { recognise: r, send: s };
+  }
+  return { keys: STAT_KEYS, chars };
+}
+function statsFromDict(d) {
+  const keys = d.keys || STAT_KEYS, b = new Array(STATS_N).fill(0);
+  for (const [c, e] of Object.entries(d.chars || {})) {
+    const i = ORDER.indexOf(c); if (i < 0) throw Error(`${c} is not in the course`);
+    [e.recognise, e.send].forEach((arr, dir) => (arr || []).forEach((x, n) => {
+      const a = STAT_KEYS.indexOf(keys[n]), j = 2 * i + dir; x = +x || 0;
+      if (a < 0) return;
+      if (a < 3) { if (!(x >= 0 && x <= 0xFFFF)) throw Error("stats out of range"); b[a * N * 4 + 2 * j] = x & 0xFF; b[a * N * 4 + 2 * j + 1] = x >> 8; }
+      else { if (!(x >= 0 && x <= 0xFF)) throw Error("stats out of range"); b[N * 12 + (a - 3) * N * 2 + j] = x; }
+    }));
+  }
+  return statsCheck(b);
+}
+function statsAsked(b) { const v = statsGet(b); return v.asked.reduce((t, x) => t + x[0] + x[1], 0); }
 function frame(type, payload) { return [0xF0, ...HEAD, VER, type, ...payload, 0xF7]; }
 function frames(p) {   // settings only to MORSE 0.7 and later (format 2); older takes the progress alone (format 1)
-  const two = p.settings && firmware && (firmware[0] > 0 || firmware[1] >= 7);
-  const body = two ? [2, ...blob(check(p)), ...setBlob(p.settings)] : [1, ...blob(check(p))];
-  const c = crc16(body), w = [...body, c & 0xFF, c >> 8];
+  // format 3 (with the stats) only to MORSE 0.10 and later
+  const two = p.settings && atLeast(0, 7), three = two && p.stats && atLeast(0, 10);
+  const body = three ? [3, ...blob(check(p)), ...setBlob(p.settings), ...statsCheck(p.stats)]
+    : two ? [2, ...blob(check(p)), ...setBlob(p.settings)] : [1, ...blob(check(p))];
+  const c = crc16(body), w = [...body, c & 0xFF, c >> 8], frames = FRAMES_OF[body[0]];
   const f = [];
-  for (let i = 0; i < FRAMES; i++) f.push(frame(T_PROG_LOAD, [i, FRAMES, ...pack7(w.slice(i * CHUNK, (i + 1) * CHUNK))]));
+  for (let i = 0; i < frames; i++) f.push(frame(T_PROG_LOAD, [i, frames, ...pack7(w.slice(i * CHUNK, (i + 1) * CHUNK))]));
   return f;
 }
 function toJSON(p) {
@@ -260,6 +306,7 @@ function toJSON(p) {
   const d = { format: "fm1-morse-progress", version: 2, firmware: firmware ? firmware.join(".") : null,
     round: p.round, streak: p.streak, open: p.open, answered: p.answered, right: p.right, chars };
   if (p.settings) d.settings = setToDict(p.settings);
+  if (p.stats) d.stats = statsToDict(p.stats);
   return JSON.stringify(d, null, 1) + "\n";
 }
 function fromJSON(text) {
@@ -273,6 +320,7 @@ function fromJSON(text) {
     p.box.push([+(e.recognise || 0), +(e.send || 0)]);
     p.last.push([e.last_recognise ?? null, e.last_send ?? null]); }
   if (d.settings) p.settings = setFromDict(d.settings);
+  if (d.stats) p.stats = statsFromDict(d.stats);
   return check(p);
 }
 function show(p, title) {
@@ -280,7 +328,7 @@ function show(p, title) {
   $("view-title").textContent = title;
   const learnt = p.box.slice(0, p.open).filter(b => b[0] >= 2 && b[1] >= 1).length;
   $("summary").textContent = `Round ${p.round} · ${p.open} letters open · ${learnt} past the line · ` +
-    `${p.answered} answered, ${p.right} right · streak ${p.streak}`;
+    `${p.answered} answered, ${p.right} right · streak ${p.streak}` + (p.stats ? ` · stats: ${statsAsked(p.stats)} first asks` : "");
   const ch = $("chart"); ch.innerHTML = "";
   ORDER.split("").forEach((c, i) => { const d = document.createElement("div"); d.textContent = c;
     d.style.background = i < p.open ? `var(--l${Math.floor((p.box[i][0] + p.box[i][1]) / 2)})` : "var(--closed)";
@@ -519,22 +567,23 @@ $("connect").onclick = async () => {
 };
 
 function readProgress(save) {
-  let buf = [], next = 0;
+  let buf = [], next = 0, count = 0;
   status("reading…", "dim");
   const timer = setTimeout(() => { asm = null; status("the FM-1 sent nothing back (MORSE 0.4 or later?)", "bad"); }, via === "Bluetooth" ? 15000 : 5000);
   asm = pl => {
-    if (pl[1] !== FRAMES || pl[0] !== next) { asm = null; clearTimeout(timer); status("a chunk went missing: try again", "bad"); return; }
-    if (pl[0] === 0) buf = [];
+    if (pl[0] === 0) { buf = []; count = pl[1]; }
+    if ((pl[1] !== 6 && pl[1] !== 21) || pl[1] !== count || pl[0] !== next) { asm = null; clearTimeout(timer); status("a chunk went missing: try again", "bad"); return; }
     buf.push(...unpack7(pl.slice(2))); next++;
-    if (next < FRAMES) return;
+    if (next < count) return;
     asm = null; clearTimeout(timer);
     try {
       const n = WIRE_N[buf[0]];
-      if (!n) throw Error(`format ${buf[0]}`);
+      if (!n || FRAMES_OF[buf[0]] !== count) throw Error(`format ${buf[0]}`);
       const w = buf.slice(0, n);
       if (crc16(w.slice(0, -2)) !== (w[n - 2] | w[n - 1] << 8)) throw Error("CRC mismatch");
       const p = unblob(w.slice(1, 1 + BLOB_N));
-      if (buf[0] === 2) p.settings = setUnblob(w.slice(1 + BLOB_N, -2));
+      if (buf[0] >= 2) p.settings = setUnblob(w.slice(1 + BLOB_N, 1 + BLOB_N + SET_N));
+      if (buf[0] === 3) p.stats = statsCheck(w.slice(1 + BLOB_N + SET_N, -2));
       if (!save) { show(p, "On the FM-1 now"); ready(); return; }
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([toJSON(p)], { type: "application/json" }));
@@ -546,7 +595,7 @@ function readProgress(save) {
       ready();
     } catch (err) { status(`refused: ${err.message}`, "bad"); }
   };
-  out.send(frame(T_PROG_REQ, []));
+  out.send(frame(T_PROG_REQ, atLeast(0, 10) ? [3] : []));   // 0.10: with the stats (format 3)
 }
 $("backup").onclick = () => readProgress(true);
 $("peek").onclick = () => readProgress(false);

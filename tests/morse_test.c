@@ -484,6 +484,24 @@ static void test_stats(void)
     CHECK(t.lapse[3][LN_REC] > 0 && ln_hard(&t, 3, LN_REC) >= 1 && ln_hard(&t, 0, LN_REC) == 0, "R hard, K not");
     CHECK(asked_r > asked_k, "R asked more often than K (%u, %u)", asked_r, asked_k);
     CHECK(ln_valid(&s) && ln_stats_valid(&t), "both valid");
+    {                                    /* 0.10: the stats as a backup's bytes, and back */
+        static uint8_t b[LN_STATS_BLOB_N];
+        ln_stats_t u;
+        const uint8_t *p = (const uint8_t *)&t;
+        uint32_t k, same = 1;
+        CHECK(LN_STATS_BLOB_N == 738u, "the stats blob is 738 bytes");
+        ln_stats_blob(&t, b);
+        CHECK(b[2 * 3 * 2] == (uint8_t)t.asked[3][LN_REC] && b[2 * 3 * 2 + 1] == (uint8_t)(t.asked[3][LN_REC] >> 8),
+              "asked[3][REC] little-endian at byte 12");
+        CHECK(b[LN_N * 2 * 6 + 3 * 2] == t.lapse[3][LN_REC], "lapse after the three u16 tables");
+        ln_stats_init(&u);
+        CHECK(ln_stats_unblob(&u, b), "it loads back");
+        for (k = 0; k < sizeof t; k++)
+            same &= ((const uint8_t *)&u)[k] == p[k];
+        CHECK(same, "the same stats");
+        b[LN_N * 2 * 2 + 1] = 0xFF;           /* wrong[0][REC] past asked */
+        CHECK(!ln_stats_unblob(&u, b) && ln_stats_valid(&u), "a blob that does not make sense: refused, unchanged");
+    }
 }
 
 /* ----------------------------------------------------------------- content --- */

@@ -110,6 +110,8 @@ grow more slowly. ([SuperMemo on Wikipedia](https://en.wikipedia.org/wiki/SuperM
   the totals on the chart keep the whole history.
 - The thresholds are our choices, in the spirit of SM-2's easiness and Anki's lapses, not values
   from a study.
+- From 0.10 the backup carries them (format 3), so practising on a phone with MORSE practice
+  (`web/learn/`) and on the FM-1 adds up to one history.
 
 ## What MORSE leaves to others
 

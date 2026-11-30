@@ -11,6 +11,11 @@ No FM-1 at hand? **[Try it in the browser](https://daviddwlee84.github.io/fm1-mo
 [fm1-emu](https://github.com/joakimeriksson/fm1-emu) emulator). Every page and button on one sheet:
 **[cheatsheet](https://daviddwlee84.github.io/fm1-morse/web/cheatsheet.html)**.
 
+**[MORSE practice](https://daviddwlee84.github.io/fm1-morse/web/learn/)** (no FM-1 at all): PRACTICE, LISTEN, KEY
+and CHART on a phone, installable and offline. The course is MORSE's own C (`learn.c`, `morse.c`, `content.c`) built
+to WebAssembly (`web/learn/build.sh`), the record it keeps is the FM-1's byte for byte, and its progress file is the
+backup above, so progress, settings and (MORSE 0.10) each letter's stats go both ways. Touch: a pad to key on (two halves as paddles), four buttons to pick from.
+
 ![MORSE on the FM-1](docs/screen.png)
 
 ## What it does
@@ -120,8 +125,10 @@ switching. MORSE 0.4 and later:
 
 The file is plain JSON, every letter's two boxes (0-5) and the rounds, and can be edited. From 0.7 it
 holds the settings too (speeds, keyer, START PAGE, ...), and loading it onto 0.7 or later restores them;
-an older MORSE, or an older file, takes the progress alone. The FM-1 shows what it received and loads
-it only after `PLAY`.
+an older MORSE, or an older file, takes the progress alone. From 0.10 it holds each letter's stats too
+(0.9's asked, missed, lapses: what makes a hard letter come back sooner), in both directions, so a phone running
+MORSE practice and the FM-1 can take turns on one course; 0.7-0.9, and a file without stats, leave the stats where
+they are. The FM-1 shows what it received and loads it only after `PLAY`.
 
 Going back from 0.7 to an older MORSE: set SETTINGS > START PAGE to MENU first (or back up). 0.6 and
 before do not know the start page and would start over, progress included.
