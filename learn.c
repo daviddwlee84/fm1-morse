@@ -337,6 +337,39 @@ int ln_stats_valid(const ln_stats_t *t)
     return 1;
 }
 
+void ln_stats_blob(const ln_stats_t *t, uint8_t *b)
+{
+    const uint16_t *w[3] = {&t->asked[0][0], &t->wrong[0][0], &t->near[0][0]};
+    const uint8_t *s[3] = {&t->lapse[0][0], &t->rq[0][0], &t->rm[0][0]};
+    uint32_t a, k;
+    for (a = 0; a < 3u; a++)
+        for (k = 0; k < LN_N * LN_NDIR; k++) {
+            *b++ = (uint8_t)w[a][k];
+            *b++ = (uint8_t)(w[a][k] >> 8);
+        }
+    for (a = 0; a < 3u; a++)
+        for (k = 0; k < LN_N * LN_NDIR; k++)
+            *b++ = s[a][k];
+}
+
+int ln_stats_unblob(ln_stats_t *t, const uint8_t *b)
+{
+    ln_stats_t u;
+    uint16_t *w[3] = {&u.asked[0][0], &u.wrong[0][0], &u.near[0][0]};
+    uint8_t *s[3] = {&u.lapse[0][0], &u.rq[0][0], &u.rm[0][0]};
+    uint32_t a, k;
+    for (a = 0; a < 3u; a++)
+        for (k = 0; k < LN_N * LN_NDIR; k++, b += 2)
+            w[a][k] = (uint16_t)(b[0] | b[1] << 8);
+    for (a = 0; a < 3u; a++)
+        for (k = 0; k < LN_N * LN_NDIR; k++)
+            s[a][k] = *b++;
+    if (!ln_stats_valid(&u))
+        return 0;
+    *t = u;
+    return 1;
+}
+
 void ln_tally(ln_stats_t *t, const ln_state_t *s, const ln_round_t *r, int result)
 {
     const ln_card_t *c = ln_card(r);

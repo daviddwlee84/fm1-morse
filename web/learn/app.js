@@ -7,7 +7,7 @@ import { loadCore, ORDER, N, GROUP, REC, SEND, WRONG, RIGHT, ALMOST, MJ_WRONG, M
 import { toJSON, fromJSON, applyFile } from "./progress.js";
 
 export const VERSION = "0.1";            // this app; the course is MORSE 0.9's (core.wasm)
-const CORE_VERSION = "0.9";
+const CORE_VERSION = "0.10";
 const STORE = "fm1-morse.rec";           // the record's 1020 bytes, base64
 const $ = id => document.getElementById(id);
 const core = await loadCore();

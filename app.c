@@ -14,22 +14,28 @@
 #include "tone.c"
 
 #define FW_MAJOR 0u
-#define FW_MINOR 9u
+#define FW_MINOR 10u
 
 /* ---------------------------------------------------------------- protocol --- */
 #define MO_VER 1u
 enum { T_HELLO_ACK = 0x01, T_TEXT, T_STOP, T_PROG_REQ, T_PROG_LOAD };   /* PROG: firmware 0.4 and later */
 enum { T_HELLO = 0x41, T_HEARTBEAT, T_CHAR, T_PROG, T_PROG_DONE };
 /* a progress backup on the wire: a format byte, ln_blob's bytes, (format 2, firmware 0.7) the settings' PROG_SET_N
- * bytes, a CRC-16/CCITT of all before it; cut into chunks of PROG_CHUNK bytes, each frame <index> <count> and the
- * chunk with its high bits gathered (8 bytes for each 7). Both formats are 6 frames; 0.7 sends 2 and loads either */
+ * bytes, (format 3, firmware 0.10) the stats' LN_STATS_BLOB_N bytes, a CRC-16/CCITT of all before it; cut into chunks
+ * of PROG_CHUNK bytes, each frame <index> <count> and the chunk with its high bits gathered (8 bytes for each 7).
+ * Formats 1 and 2 are 6 frames, 3 is 21. PROG_REQ with no payload gets format 2, as before (a host that knows only
+ * 6 frames keeps working); a payload byte of 3 or more asks for format 3. 0.10 loads any of the three */
 #define PROG_FORMAT 2u
+#define PROG_FORMAT3 3u
 #define PROG_SET_N 12u                   /* set_blob: wpm eff keyer swap flags cards learn look pitch(u16 LE) send prog */
 #define PROG_N1 (1u + LN_BLOB_N + 2u)
 #define PROG_N (1u + LN_BLOB_N + PROG_SET_N + 2u)
+#define PROG_N3 (1u + LN_BLOB_N + PROG_SET_N + LN_STATS_BLOB_N + 2u)
 #define PROG_CHUNK 49u
 #define PROG_FRAMES ((PROG_N + PROG_CHUNK - 1u) / PROG_CHUNK)
+#define PROG_FRAMES3 ((PROG_N3 + PROG_CHUNK - 1u) / PROG_CHUNK)
 typedef char prog_formats_same_frames[(PROG_N1 + PROG_CHUNK - 1u) / PROG_CHUNK == PROG_FRAMES ? 1 : -1];
+typedef char prog_format3_is_21_frames[PROG_FRAMES3 == 21u ? 1 : -1];
 enum { PD_LOADED, PD_DECLINED, PD_BAD };   /* T_PROG_DONE's answer to a load */
 /* Vail's MIDI keying (vail-adapter docs/MIDI_INTEGRATION_SPEC.md): channel 1, note 0 a timed key-down */
 #define MIDI_KEY_ON (0x09u | 0x90u << 8 | 0x00u << 16 | 0x7Fu << 24)
@@ -272,12 +278,15 @@ static struct {
     ln_state_t draft;                    /* CHART's copy; ASK_LOAD's backup */
     uint8_t draft_has_set;               /* ASK_LOAD: the backup carries settings (format 2) */
     set_t draft_set;
+    uint8_t draft_has_st;                /* ASK_LOAD: and the stats (format 3, 0.10) */
+    ln_stats_t draft_st;
 } pg;
 
 static struct {                          /* a progress backup going out, coming in */
-    uint8_t tx_on, tx_i;
+    uint8_t tx_on, tx_i, tx_fmt;         /* tx_fmt: PROG_FORMAT, or PROG_FORMAT3 when the host asked for it */
     uint8_t rx_next;                     /* the chunk expected next */
-    uint8_t buf[PROG_FRAMES * PROG_CHUNK];
+    uint8_t rx_frames;                   /* the chunks this backup comes in (chunk 0 says) */
+    uint8_t buf[PROG_FRAMES3 * PROG_CHUNK];
 } prog;
 
 static const uint8_t WHITE[16] = PLAT_WHITE_KEYS;
@@ -754,9 +763,10 @@ static int host_frame(const uint8_t *p, uint32_t n, int transport)
     case T_STOP:
         play_stop(&prx);
         break;
-    case T_PROG_REQ:                     /* the progress, out (nothing changes here) */
+    case T_PROG_REQ:                     /* the progress, out (nothing changes here); [3]: with the stats */
         prog.tx_on = 1;
         prog.tx_i = 0;
+        prog.tx_fmt = (uint8_t)(len >= 1u && d[0] >= PROG_FORMAT3 ? PROG_FORMAT3 : PROG_FORMAT);
         break;
     case T_PROG_LOAD:
         prog_in(d, len);
@@ -1152,6 +1162,8 @@ static void ask_yes(void)
         if (pr.active || pr.ps != PS_START)
             practice_leave();
         rec.ln = pg.draft;
+        if (pg.draft_has_st)             /* format 3: the stats too (else the ones here stay) */
+            rec.st = pg.draft_st;
         if (pg.draft_has_set) {          /* the settings too: retimed now, START PAGE from the next start */
             SET = pg.draft_set;
             timing_apply();
@@ -1160,7 +1172,8 @@ static void ask_yes(void)
 #endif
         }
         rec_save();
-        app_say(pg.draft_has_set ? "LOADED" : "PROGRESS LOADED", pg.draft_has_set ? "PROGRESS + SETTINGS" : "");
+        app_say(pg.draft_has_st ? "LOADED + STATS" : pg.draft_has_set ? "LOADED" : "PROGRESS LOADED",
+                pg.draft_has_set ? "PROGRESS + SETTINGS" : "");
         prog_done(PD_LOADED);
         break;
     case ASK_PLACE:
@@ -1241,15 +1254,20 @@ static int set_unblob(set_t *t, const uint8_t *b)   /* 1 when the settings make 
     return set_valid(t);
 }
 
-static void prog_fill(uint8_t *b)        /* PROG_N bytes: the format, the record, the settings, the CRC */
+static uint32_t prog_fill(uint8_t *b, uint32_t fmt)   /* the format, the record, the settings, (3) the stats, the
+                                                      * CRC: PROG_N or PROG_N3 bytes, how many returned */
 {
+    uint32_t n = fmt == PROG_FORMAT3 ? PROG_N3 : PROG_N;
     uint16_t c;
-    b[0] = PROG_FORMAT;
+    b[0] = (uint8_t)fmt;
     ln_blob(&rec.ln, b + 1);
     set_blob(&SET, b + 1u + LN_BLOB_N);
-    c = crc16(b, PROG_N - 2u);
-    b[PROG_N - 2u] = (uint8_t)c;
-    b[PROG_N - 1u] = (uint8_t)(c >> 8);
+    if (fmt == PROG_FORMAT3)
+        ln_stats_blob(&rec.st, b + 1u + LN_BLOB_N + PROG_SET_N);
+    c = crc16(b, n - 2u);
+    b[n - 2u] = (uint8_t)c;
+    b[n - 1u] = (uint8_t)(c >> 8);
+    return n;
 }
 
 static uint32_t pack7(const uint8_t *in, uint32_t n, uint8_t *out)   /* each 7 bytes: their high bits, then them */
@@ -1280,42 +1298,54 @@ static uint32_t unpack7(const uint8_t *in, uint32_t n, uint8_t *out, uint32_t ma
 
 static void prog_pump(void)              /* the backup out, a frame each main-loop pass while the USB takes them */
 {
-    uint8_t b[PROG_N], f[2u + PROG_CHUNK + PROG_CHUNK / 7u + 1u];
-    uint32_t off, m, k;
+    static uint8_t b[PROG_N3];
+    uint8_t f[2u + PROG_CHUNK + PROG_CHUNK / 7u + 1u];
+    uint32_t off, m, k, n, frames;
     if (!prog.tx_on)
         return;
-    prog_fill(b);
+    n = prog_fill(b, prog.tx_fmt);
+    frames = (n + PROG_CHUNK - 1u) / PROG_CHUNK;
     off = prog.tx_i * PROG_CHUNK;
-    m = PROG_N - off < PROG_CHUNK ? PROG_N - off : PROG_CHUNK;
+    m = n - off < PROG_CHUNK ? n - off : PROG_CHUNK;
     f[0] = prog.tx_i;
-    f[1] = (uint8_t)PROG_FRAMES;
+    f[1] = (uint8_t)frames;
     k = 2u + pack7(b + off, m, f + 2);
-    if (hl_send(&link, T_PROG, f, k) == 0 && ++prog.tx_i >= PROG_FRAMES)
+    if (hl_send(&link, T_PROG, f, k) == 0 && ++prog.tx_i >= frames)
         prog.tx_on = 0;
 }
 
 static void prog_in(const uint8_t *d, uint32_t len)   /* a chunk of a backup to load */
 {
-    uint32_t i, off, n;
+    uint32_t i, off, n, fmt;
     uint16_t c;
-    if (len < 3u || d[1] != PROG_FRAMES || d[0] >= PROG_FRAMES) {
+    if (len < 3u || (d[1] != PROG_FRAMES && d[1] != PROG_FRAMES3) || d[0] >= d[1]) {
         prog_done(PD_BAD);
         return;
     }
-    if (d[0] == 0u)
+    if (d[0] == 0u) {
         prog.rx_next = 0;
-    if (d[0] != prog.rx_next) {          /* one missed: start again */
+        prog.rx_frames = d[1];
+    }
+    if (d[0] != prog.rx_next || d[1] != prog.rx_frames) {   /* one missed, or another backup: start again */
         prog.rx_next = 0;
         prog_done(PD_BAD);
         return;
     }
+    n = prog.rx_frames == PROG_FRAMES3 ? PROG_N3 : PROG_N;
     off = d[0] * PROG_CHUNK;
-    (void)unpack7(d + 2, len - 2u, prog.buf + off, PROG_N - off < PROG_CHUNK ? PROG_N - off : PROG_CHUNK);
+    (void)unpack7(d + 2, len - 2u, prog.buf + off, n - off < PROG_CHUNK ? n - off : PROG_CHUNK);
     prog.rx_next++;
-    if (prog.rx_next < PROG_FRAMES)
+    if (prog.rx_next < prog.rx_frames)
         return;
     prog.rx_next = 0;
-    n = prog.buf[0] == 1u ? PROG_N1 : PROG_N;   /* format 1 (0.4-0.6): the progress alone */
+    fmt = prog.buf[0];
+    /* the format must fit the chunks it came in: 1 (0.4-0.6, the progress alone) and 2 in 6, 3 in 21 */
+    if (prog.rx_frames == PROG_FRAMES3 ? fmt != PROG_FORMAT3 : fmt != 1u && fmt != PROG_FORMAT) {
+        prog_done(PD_BAD);
+        app_say("BACKUP REFUSED", "IT DOES NOT CHECK OUT");
+        return;
+    }
+    n = fmt == 1u ? PROG_N1 : fmt == PROG_FORMAT ? PROG_N : PROG_N3;
     c = crc16(prog.buf, n - 2u);
     if (pg.ask && pg.ask != ASK_LOAD) {  /* another question is up: answer that first */
         prog_done(PD_DECLINED);
@@ -1323,10 +1353,11 @@ static void prog_in(const uint8_t *d, uint32_t len)   /* a chunk of a backup to 
     }
     if (pg.edit)
         chart_edit_off("EDIT DROPPED");
-    pg.draft_has_set = prog.buf[0] == PROG_FORMAT;
-    i = (prog.buf[0] == 1u || prog.buf[0] == PROG_FORMAT) && prog.buf[n - 2u] == (uint8_t)c
-        && prog.buf[n - 1u] == (uint8_t)(c >> 8) && ln_unblob(&pg.draft, prog.buf + 1)
-        && (!pg.draft_has_set || set_unblob(&pg.draft_set, prog.buf + 1u + LN_BLOB_N));
+    pg.draft_has_set = fmt != 1u;
+    pg.draft_has_st = fmt == PROG_FORMAT3;
+    i = prog.buf[n - 2u] == (uint8_t)c && prog.buf[n - 1u] == (uint8_t)(c >> 8) && ln_unblob(&pg.draft, prog.buf + 1)
+        && (!pg.draft_has_set || set_unblob(&pg.draft_set, prog.buf + 1u + LN_BLOB_N))
+        && (!pg.draft_has_st || ln_stats_unblob(&pg.draft_st, prog.buf + 1u + LN_BLOB_N + PROG_SET_N));
     if (!i) {
         prog_done(PD_BAD);
         app_say("BACKUP REFUSED", "IT DOES NOT CHECK OUT");
@@ -3067,6 +3098,7 @@ static void ask_at(int32_t oy)           /* a question about the progress */
         text_cat(t, " RIGHT");
         text_c(120, 66 - oy, &FONT_XS, t, C_GRAY);
         text_c(120, 84 - oy, &FONT_XS, pg.ask != ASK_LOAD ? "the progress as edited"
+               : pg.draft_has_st  ? "replaces progress, settings, stats"
                : pg.draft_has_set ? "replaces the progress + settings" : "replaces the progress here",
                C_DIM);
     }

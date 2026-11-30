@@ -119,6 +119,11 @@ int ln_unblob(ln_state_t *s, const uint8_t *b);
 /* the stats (ln_stats_t) */
 void ln_stats_init(ln_stats_t *t);
 int ln_stats_valid(const ln_stats_t *t);  /* 1 when a loaded copy makes sense */
+/* the stats as bytes for a backup (0.10, format 3): asked, wrong, near (u16 little-endian), lapse, rq, rm (u8), each
+ * [character][direction] in order, no padding; ln_stats_unblob returns 1 when it makes sense (t unchanged if not) */
+#define LN_STATS_BLOB_N (LN_N * LN_NDIR * (3u * 2u + 3u))
+void ln_stats_blob(const ln_stats_t *t, uint8_t *b);
+int ln_stats_unblob(ln_stats_t *t, const uint8_t *b);
 #define LN_HARD_MIN 4u                   /* recent asks before ln_hard judges */
 /* 0 fine, 1 hard (recent misses 20 % or more, an almost half a miss), 2 very hard (40 % or more) */
 uint32_t ln_hard(const ln_stats_t *t, uint32_t i, int dir);
